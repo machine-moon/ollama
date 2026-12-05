@@ -1,0 +1,119 @@
+name: sync-upstream
+
+# Weekly: rebase main onto ollama/ollama main and force-push (with lease).
+# The push is made with a PAT so that it (a) triggers the `docker` workflow and
+# (b) is allowed to update files under .github/workflows.
+# On conflict: abort, open an issue (instant email) and fail the run.
+#
+# Required secret: REBASE_PAT  (classic PAT with `repo` + `workflow` scopes,
+#                               or fine-grained: contents, workflows, issues, actions = write)
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/ollama/ollama.git
+  BRANCH: main
+  GH_TOKEN: ${{ secrets.REBASE_PAT }}
+
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PAT is configured
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::Secret REBASE_PAT is not set"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.REBASE_PAT }}
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream "$BRANCH" --tags
+
+      - name: Rebase
+        id: rebase
+        shell: bash
+        run: |
+          set -uo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge-base --is-ancestor "upstream/$BRANCH" HEAD; then
+            echo "Already up to date with upstream."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rebase "upstream/$BRANCH"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "conflict=true"
+            echo "files<<EOF"
+            git diff --name-only --diff-filter=U
+            echo "EOF"
+            echo "commit=$(git rev-parse --short REBASE_HEAD 2>/dev/null || echo unknown)"
+          } >> "$GITHUB_OUTPUT"
+          git rebase --abort
+          exit 1
+
+      - name: Push
+        if: steps.rebase.outputs.changed == 'true'
+        run: git push --force-with-lease origin "HEAD:$BRANCH"
+
+      - name: Keep upstream workflows disabled
+        if: steps.rebase.outputs.changed == 'true'
+        run: |
+          gh workflow list --all --json id,name,path,state --limit 200 \
+            | jq -r '.[] | select(.state=="active") | select(.path | test("/(docker|sync-upstream)\\.yml$") | not) | .id' \
+            | while read -r id; do gh workflow disable "$id" || true; done
+
+      - name: Report conflict
+        if: failure() && steps.rebase.outputs.conflict == 'true'
+        env:
+          FILES: ${{ steps.rebase.outputs.files }}
+          COMMIT: ${{ steps.rebase.outputs.commit }}
+        run: |
+          body="Weekly rebase of \`$BRANCH\` onto \`ollama/ollama\` hit a conflict while replaying \`$COMMIT\`. Nothing was pushed.
+
+          Conflicting files:
+          \`\`\`
+          $FILES
+          \`\`\`
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          Fix locally:
+          \`\`\`
+          git fetch upstream && git rebase upstream/$BRANCH
+          # resolve, then
+          git push --force-with-lease origin $BRANCH
+          \`\`\`"
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream rebase conflict ($(date -u +%F))" \
+            --body "$body" \
+            --assignee "$GITHUB_REPOSITORY_OWNER" || \
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream rebase conflict ($(date -u +%F))" --body "$body"
